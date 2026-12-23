@@ -2,7 +2,7 @@ import { appendFileSync, mkdirSync, statSync, readFileSync, writeFileSync } from
 import { join } from "node:path"
 import { homedir } from "node:os"
 
-export const VERSION = "1.0.0"
+export const VERSION = "1.0.1"
 
 export const STATE_DIR = join(process.env.XDG_DATA_HOME || join(homedir(), ".local", "share"), "opencode", "simple-trim")
 export const STATE_FILE = join(STATE_DIR, "armed.json")

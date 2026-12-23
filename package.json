@@ -1,6 +1,6 @@
 {
   "name": "simple-trim",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "type": "module",
   "description": "Manual, LLM-free context trimming for OpenCode v2 (/trim, /untrim)",
   "license": "MIT",

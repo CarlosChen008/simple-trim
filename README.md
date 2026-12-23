@@ -3,7 +3,7 @@
 OpenCode v2 插件：**手动**压缩上下文，全程不调用模型。
 `/compact` 的零 LLM 便宜替代品 —— 相当于“把发给模型的历史剪短”，而不是“让模型写摘要”。
 
-- `/trim`   → 选择压缩档位（写入状态文件，**不产生任何模型请求**）
+- `/trim`   → 设置压缩档位（写入状态文件，**不产生任何模型请求**）
 - `/untrim` → 立即恢复完整历史
 
 磁盘上的会话历史**永远不改**：裁剪只作用于下一次出站请求，所以随时可逆，比真 compact 更安全。
@@ -20,7 +20,7 @@ opencode plugin add git+https://github.com/CarlosChen008/simple-trim.git
 固定到某个版本（推荐，避免上游改动影响）：
 
 ```bash
-opencode plugin add git+https://github.com/CarlosChen008/simple-trim.git#v1.0.0
+opencode plugin add git+https://github.com/CarlosChen008/simple-trim.git#v1.0.1
 ```
 
 > `github:CarlosChen008/simple-trim` 也能用，但 npm 对 `github:` 短写默认走 SSH；没配 GitHub SSH key 时请用上面的 `git+https://`。
@@ -38,9 +38,7 @@ opencode service restart   # 保险：重建服务实例（不影响会话数据
 
 ## 使用
 
-TUI 里直接输入 `/trim`，会弹出档位选择；`/untrim` 恢复完整历史。
-
-Web 端没有选择对话框，用参数选档位（同样只写状态文件，不发模型请求）：
+TUI 与 Web 都用同一个 `/trim` 命令，用参数选档位（只写状态文件，不发模型请求）：
 
 | 命令 | 效果 |
 |---|---|
@@ -49,6 +47,8 @@ Web 端没有选择对话框，用参数选档位（同样只写状态文件，�
 | `/trim 2` | 最近两轮完整保留 |
 | `/trim stub` | keep 0，历史工具调用留一行 stub |
 | `/trim off` 或 `/untrim` | 恢复完整历史 |
+
+命令由 server 侧统一注册（`ctx.command.transform`），`tui.js` 不再重复注册 keymap 命令，所以 TUI 和 Web 的命令列表里都只有一个 `/trim`、`/untrim`。
 
 ## 旋钮
 
