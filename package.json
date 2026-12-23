@@ -1,0 +1,38 @@
+{
+  "name": "simple-trim",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Manual, LLM-free context trimming for OpenCode v2 (/trim, /untrim)",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/CarlosChen008/simple-trim.git"
+  },
+  "homepage": "https://github.com/CarlosChen008/simple-trim#readme",
+  "bugs": {
+    "url": "https://github.com/CarlosChen008/simple-trim/issues"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "context",
+    "trim",
+    "compact",
+    "llm"
+  ],
+  "files": [
+    "server.js",
+    "tui.js",
+    "shared.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "exports": {
+    "./server": "./server.js",
+    "./tui": "./tui.js"
+  },
+  "scripts": {
+    "test": "node test.mjs",
+    "e2e": "node e2e.mjs"
+  }
+}
