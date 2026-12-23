@@ -5,9 +5,13 @@ import { STATE_DIR, STATE_FILE, TRACE_FILE } from "./shared.js"
 
 const hooks = {}
 const commands = {}
+const notices = []
 await plugin.setup({
   options: {},
-  session: { hook: async (name, fn) => { hooks[name] = fn } },
+  session: {
+    hook: async (name, fn) => { hooks[name] = fn },
+    synthetic: async (input) => { notices.push(input) },
+  },
   command: {
     transform: async (fn) => {
       fn({ add: (cmd) => { commands[cmd.name] = cmd } })
@@ -100,10 +104,28 @@ const check = (label, condition, detail = "") => {
   check("注册 trim/untrim 命令", Boolean(commands.trim && commands.untrim))
   await commands.trim.execute({ sessionID: "ses_cmd", prompt: { text: "1" } })
   check("/trim 1 写 armed", JSON.parse(readFileSync(STATE_FILE, "utf8")).ses_cmd?.keep === 1)
+  check("/trim 1 有提示且不发模型请求", notices.length === 1 && notices[0].resume === false && /keep=1/.test(notices[0].text), notices[0]?.text)
   await commands.trim.execute({ sessionID: "ses_cmd", prompt: { text: "stub" } })
   check("/trim stub 写 toolLine", JSON.parse(readFileSync(STATE_FILE, "utf8")).ses_cmd?.toolLine === 80)
+  check("/trim stub 有提示", notices.length === 2 && /stub/.test(notices[1].text), notices[1]?.text)
   await commands.untrim.execute({ sessionID: "ses_cmd" })
   check("/untrim 删除 armed", !("ses_cmd" in JSON.parse(readFileSync(STATE_FILE, "utf8"))))
+  check("/untrim 有提示", notices.length === 3 && /恢复完整历史/.test(notices[2].text), notices[2]?.text)
+}
+
+// 8) TUI 侧：收到 simple-trim 系统提示时弹 toast
+{
+  const { default: tui } = await import("./tui.js")
+  const toasts = []
+  const handlers = {}
+  await tui.setup({
+    event: { on: (name, fn) => { handlers[name] = fn; return () => {} } },
+    ui: { toast: { show: (t) => toasts.push(t) } },
+  })
+  handlers["session.inbox.enqueued"]?.({ data: { item: { type: "synthetic", payload: { description: "已开启", metadata: { source: "simple-trim" } } } } })
+  check("TUI toast 反馈", toasts.length === 1 && toasts[0].message === "已开启", toasts[0]?.message)
+  handlers["session.inbox.enqueued"]?.({ data: { item: { type: "user", payload: { text: "hi" } } } })
+  check("TUI 不响应普通消息", toasts.length === 1)
 }
 
 // 恢复 e2e 之前的真实状态，别把用户 /trim 过的会话清掉

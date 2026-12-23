@@ -23,6 +23,24 @@ function saveArmed(data) {
   renameSync(tmp, STATE_FILE)
 }
 
+// 命令的返回值不会展示给用户（TUI / Web 都只忽略返回、出错才弹 toast）。
+// 用 session.synthetic 往当前会话塞一条系统提示，resume:false 不触发模型请求。
+async function notify(ctx, sessionID, message) {
+  trace(`notify session=${sessionID} ${message}`)
+  try {
+    if (!sessionID || typeof ctx?.session?.synthetic !== "function") return
+    await ctx.session.synthetic({
+      sessionID,
+      text: `[simple-trim] ${message}`,
+      description: message,
+      metadata: { source: "simple-trim" },
+      resume: false,
+    })
+  } catch (error) {
+    trace(`notify error session=${sessionID} ${error?.stack || error}`)
+  }
+}
+
 function opts(ctx) {
   const o = ctx?.options || {}
   const env = (k, d) => (process.env[k] === undefined || process.env[k] === "" ? d : process.env[k])
@@ -120,7 +138,8 @@ export default {
         description: "压缩上下文（不调用模型），可选参数：0 / 1 / 2 / stub / off",
         execute: async ({ sessionID, prompt }) => {
           try {
-            const parsed = parseTrimArg(prompt?.text)
+            const raw = String(prompt?.text ?? "").trim()
+            const parsed = parseTrimArg(raw)
             const level = parsed === undefined ? { enabled: true, keep: 0, toolLine: 0, text: true, media: false } : parsed
             const data = { ...readArmed() }
             if (level === null) delete data[sessionID]
@@ -130,6 +149,13 @@ export default {
               `command trim session=${sessionID} arg=${JSON.stringify(prompt?.text ?? "")} ` +
                 (level === null ? "off" : `keep=${level.keep} toolLine=${level.toolLine}`),
             )
+            let message
+            if (level === null) message = "已关闭：恢复完整历史，下一次请求生效"
+            else if (level.toolLine > 0) message = `已开启：历史工具调用保留一行 stub（toolLine=${level.toolLine}），下一次请求生效`
+            else if (level.keep > 0) message = `已开启：保留最近 ${level.keep} 轮完整历史（keep=${level.keep}），下一次请求生效`
+            else message = "已开启：历史只保留用户与助手正文（keep=0），下一次请求生效"
+            if (parsed === undefined) message = `未知参数 "${raw}"，已按 keep=0 处理。${message}`
+            await notify(ctx, sessionID, message)
           } catch (error) {
             trace(`command trim error session=${sessionID} ${error?.stack || error}`)
           }
@@ -144,6 +170,7 @@ export default {
             delete data[sessionID]
             saveArmed(data)
             trace(`command untrim session=${sessionID}`)
+            await notify(ctx, sessionID, "已关闭：恢复完整历史，下一次请求生效")
           } catch (error) {
             trace(`command untrim error session=${sessionID} ${error?.stack || error}`)
           }

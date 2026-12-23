@@ -20,7 +20,7 @@ opencode plugin add git+https://github.com/CarlosChen008/simple-trim.git
 固定到某个版本（推荐，避免上游改动影响）：
 
 ```bash
-opencode plugin add git+https://github.com/CarlosChen008/simple-trim.git#v1.0.1
+opencode plugin add git+https://github.com/CarlosChen008/simple-trim.git#v1.0.2
 ```
 
 > `github:CarlosChen008/simple-trim` 也能用，但 npm 对 `github:` 短写默认走 SSH；没配 GitHub SSH key 时请用上面的 `git+https://`。
@@ -49,6 +49,8 @@ TUI 与 Web 都用同一个 `/trim` 命令，用参数选档位（只写状态�
 | `/trim off` 或 `/untrim` | 恢复完整历史 |
 
 命令由 server 侧统一注册（`ctx.command.transform`），`tui.js` 不再重复注册 keymap 命令，所以 TUI 和 Web 的命令列表里都只有一个 `/trim`、`/untrim`。
+
+执行后会往当前会话插入一条系统提示（`session.synthetic`，`resume:false` 不触发模型请求），例如 `已开启：历史只保留用户与助手正文（keep=0），下一次请求生效`，TUI 与 Web 都能看到。
 
 ## 旋钮
 
