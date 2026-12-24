@@ -1,19 +1,27 @@
-// simple-trim — server 侧：只有在 TUI 里执行过 /trim 的会话，才压缩出站请求。
+// simple-trim — server 侧：/trim 只压缩「执行命令那一刻已有的历史」（一次性 cutoff），
+// 之后新增的思考/工具输出永远原样放行。不调用模型。
 // 原则：这个 hook 永远不能抛异常。任何内部错误都 fail-open（保持原样）并写 trace。
-import { mkdirSync, renameSync, writeFileSync } from "node:fs"
-import { readArmed, sessionState, STATE_DIR, STATE_FILE, trace, VERSION } from "./shared.js"
+import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
+import { BACKUP_DIR, invalidateArmed, readArmed, sessionState, STATE_DIR, STATE_FILE, trace, VERSION } from "./shared.js"
 
 const DROP = new Set(["tool-call", "reasoning"])
 
-// Web 端没有 TUI 的对话框，/trim 用参数选档位：/trim [0|1|2|stub|off]
+const LEVELS = {
+  "": { keep: 0, toolLine: 0, text: true, media: false },
+  0: { keep: 0, toolLine: 0, text: true, media: false },
+  keep0: { keep: 0, toolLine: 0, text: true, media: false },
+  1: { keep: 1, toolLine: 0, text: true, media: false },
+  keep1: { keep: 1, toolLine: 0, text: true, media: false },
+  2: { keep: 2, toolLine: 0, text: true, media: false },
+  keep2: { keep: 2, toolLine: 0, text: true, media: false },
+  stub: { keep: 0, toolLine: 80, text: true, media: false },
+}
+
+// 返回值：undefined = 不认识该参数；对象 = 开启该档位
 function parseTrimArg(text) {
   const arg = String(text ?? "").trim().toLowerCase()
-  if (arg === "" || arg === "0" || arg === "keep0") return { enabled: true, keep: 0, toolLine: 0, text: true, media: false }
-  if (arg === "1" || arg === "keep1") return { enabled: true, keep: 1, toolLine: 0, text: true, media: false }
-  if (arg === "2" || arg === "keep2") return { enabled: true, keep: 2, toolLine: 0, text: true, media: false }
-  if (arg === "stub") return { enabled: true, keep: 0, toolLine: 80, text: true, media: false }
-  if (arg === "off" || arg === "untrim") return null
-  return undefined
+  return Object.prototype.hasOwnProperty.call(LEVELS, arg) ? LEVELS[arg] : undefined
 }
 
 function saveArmed(data) {
@@ -21,24 +29,7 @@ function saveArmed(data) {
   const tmp = `${STATE_FILE}.${process.pid}.tmp`
   writeFileSync(tmp, JSON.stringify(data, null, 2))
   renameSync(tmp, STATE_FILE)
-}
-
-// 命令的返回值不会展示给用户（TUI / Web 都只忽略返回、出错才弹 toast）。
-// 用 session.synthetic 往当前会话塞一条系统提示，resume:false 不触发模型请求。
-async function notify(ctx, sessionID, message) {
-  trace(`notify session=${sessionID} ${message}`)
-  try {
-    if (!sessionID || typeof ctx?.session?.synthetic !== "function") return
-    await ctx.session.synthetic({
-      sessionID,
-      text: `[simple-trim] ${message}`,
-      description: message,
-      metadata: { source: "simple-trim" },
-      resume: false,
-    })
-  } catch (error) {
-    trace(`notify error session=${sessionID} ${error?.stack || error}`)
-  }
+  invalidateArmed()
 }
 
 function opts(ctx) {
@@ -51,6 +42,7 @@ function opts(ctx) {
     toolLine: Math.max(0, num(o.toolLine ?? env("SIMPLE_TRIM_TOOL_LINE", undefined), 0)),
     text: bool(o.text ?? env("SIMPLE_TRIM_TEXT", undefined), true),
     media: bool(o.media ?? env("SIMPLE_TRIM_MEDIA", undefined), false),
+    note: bool(o.note ?? env("SIMPLE_TRIM_NOTE", undefined), true),
   }
 }
 
@@ -124,58 +116,100 @@ export function trimMessages(messages, cfg) {
   return head.concat(messages.slice(cut))
 }
 
+/** 轻量指纹：用于确认 cutoff 位置在会话历史里还没错位（revert/compact 之后可能变） */
+function fingerprint(message) {
+  try {
+    const s = JSON.stringify(message ?? null)
+    let h = 0x811c9dc5
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i)
+      h = Math.imul(h, 0x01000193)
+    }
+    return (h >>> 0).toString(16)
+  } catch {
+    return null
+  }
+}
+
+function backup(sessionID, messages, cfg) {
+  mkdirSync(BACKUP_DIR, { recursive: true })
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-")
+  const safe = String(sessionID || "session").replace(/[^\w.-]/g, "_")
+  let file = join(BACKUP_DIR, `${safe}-${stamp}.json`)
+  for (let i = 1; existsSync(file); i++) file = join(BACKUP_DIR, `${safe}-${stamp}-${i}.json`)
+  const payload = { sessionID, at: Date.now(), cutoff: messages.length, cfg, messages }
+  const tmp = `${file}.${process.pid}.tmp`
+  writeFileSync(tmp, JSON.stringify(payload))
+  renameSync(tmp, file)
+  return file
+}
+
+function summaryNote(level) {
+  const bits = [`keep=${level.keep}`]
+  if (level.toolLine > 0) bits.push(`toolLine=${level.toolLine}`)
+  if (!level.text) bits.push("text=off")
+  return bits.join(" ")
+}
+
 export default {
   id: "simple-trim",
   async setup(ctx) {
     const base = opts(ctx)
-    trace(`loaded v=${VERSION} keep=${base.keep} toolLine=${base.toolLine} text=${base.text} media=${base.media}`)
+    trace(`loaded v=${VERSION} keep=${base.keep} toolLine=${base.toolLine} text=${base.text} media=${base.media} note=${base.note}`)
+
+    // 不走模型、但能在会话里看到一行反馈的通道：synthetic(resume:false)
+    // resume:false = 只进 inbox，不启动 agent，因此不会产生任何 LLM 调用。
+    const note = async (sessionID, text, description) => {
+      if (!base.note) return
+      try {
+        if (typeof ctx?.session?.synthetic !== "function") return
+        await ctx.session.synthetic({ sessionID, text, description, resume: false })
+      } catch (error) {
+        trace(`note failed session=${sessionID} ${error?.stack || error}`)
+      }
+    }
 
     const registerCommands = async () => {
       if (typeof ctx?.command?.transform !== "function") return
       await ctx.command.transform((editor) => {
-      editor.add({
-        name: "trim",
-        description: "压缩上下文（不调用模型），可选参数：0 / 1 / 2 / stub / off",
-        execute: async ({ sessionID, prompt }) => {
-          try {
-            const raw = String(prompt?.text ?? "").trim()
-            const parsed = parseTrimArg(raw)
-            const level = parsed === undefined ? { enabled: true, keep: 0, toolLine: 0, text: true, media: false } : parsed
-            const data = { ...readArmed() }
-            if (level === null) delete data[sessionID]
-            else data[sessionID] = { ...level, at: Date.now() }
-            saveArmed(data)
-            trace(
-              `command trim session=${sessionID} arg=${JSON.stringify(prompt?.text ?? "")} ` +
-                (level === null ? "off" : `keep=${level.keep} toolLine=${level.toolLine}`),
-            )
-            let message
-            if (level === null) message = "已关闭：恢复完整历史，下一次请求生效"
-            else if (level.toolLine > 0) message = `已开启：历史工具调用保留一行 stub（toolLine=${level.toolLine}），下一次请求生效`
-            else if (level.keep > 0) message = `已开启：保留最近 ${level.keep} 轮完整历史（keep=${level.keep}），下一次请求生效`
-            else message = "已开启：历史只保留用户与助手正文（keep=0），下一次请求生效"
-            if (parsed === undefined) message = `未知参数 "${raw}"，已按 keep=0 处理。${message}`
-            await notify(ctx, sessionID, message)
-          } catch (error) {
-            trace(`command trim error session=${sessionID} ${error?.stack || error}`)
-          }
-        },
-      })
-      editor.add({
-        name: "untrim",
-        description: "恢复完整历史（不调用模型）",
-        execute: async ({ sessionID }) => {
-          try {
-            const data = { ...readArmed() }
-            delete data[sessionID]
-            saveArmed(data)
-            trace(`command untrim session=${sessionID}`)
-            await notify(ctx, sessionID, "已关闭：恢复完整历史，下一次请求生效")
-          } catch (error) {
-            trace(`command untrim error session=${sessionID} ${error?.stack || error}`)
-          }
-        },
-      })
+        editor.add({
+          name: "trim",
+          description: "一次性压缩已有上下文（不调用模型）。参数：0 / 1 / 2 / stub / status",
+          execute: async ({ sessionID, prompt }) => {
+            try {
+              const raw = String(prompt?.text ?? "").trim().toLowerCase()
+              if (raw === "status") {
+                const cur = sessionState(readArmed(), sessionID)
+                const desc = !cur
+                  ? "off"
+                  : cur.cutoff === undefined
+                    ? `pending (${summaryNote(cur)})`
+                    : `cutoff=${cur.cutoff} ${summaryNote(cur)}`
+                await note(sessionID, `[simple-trim] status: ${desc}`, `simple-trim: ${desc}`)
+                trace(`command trim status session=${sessionID} ${desc}`)
+                return
+              }
+              const level = parseTrimArg(raw)
+              if (level === undefined) {
+                await note(sessionID, "[simple-trim] 未知参数。用 /trim 0|1|2|stub|status", "simple-trim: 未知参数（用 0/1/2/stub/status）")
+                trace(`command trim bad-arg session=${sessionID} arg=${JSON.stringify(prompt?.text ?? "")}`)
+                return
+              }
+              const data = { ...readArmed() }
+              data[sessionID] = { pending: true, ...level, at: Date.now() }
+              saveArmed(data)
+              trace(`command trim session=${sessionID} arg=${JSON.stringify(prompt?.text ?? "")} pending ${summaryNote(level)}`)
+              await note(
+                sessionID,
+                `[simple-trim] 已记录（${summaryNote(level)}）。下一次请求会把此刻已有的历史压缩并完整备份到 ${BACKUP_DIR}/；` +
+                  `之后新增的思考、工具调用和工具输出不再裁剪，无需再次执行。恢复原历史只需删除 armed.json 里该会话的条目。`,
+                `simple-trim: ${summaryNote(level)}（下次请求生效，不调用模型）`,
+              )
+            } catch (error) {
+              trace(`command trim error session=${sessionID} ${error?.stack || error}`)
+            }
+          },
+        })
       })
     }
     try {
@@ -189,7 +223,8 @@ export default {
     await ctx.session.hook("context", (event) => {
       try {
         const sid = event?.sessionID || "?"
-        const armed = sessionState(readArmed(), event?.sessionID)
+        const mapping = readArmed()
+        const armed = sessionState(mapping, event?.sessionID)
         if (!armed) {
           // 每个会话只记一次，用来区分「hook 没跑」和「hook 跑了但这个会话没 /trim」
           if (!seen.has(sid)) {
@@ -206,16 +241,51 @@ export default {
           text: armed.text ?? base.text,
           media: armed.media ?? base.media,
         }
+
+        // 首次应用（pending）：把此刻的完整历史备份，并记下 cutoff 下标；
+        // 之后所有请求只裁 messages[0..cutoff)，cutoff 之后的新内容原样放行。
+        let entry = armed
+        if (entry.pending || entry.cutoff === undefined) {
+          const original = event.messages.slice()
+          const file = backup(sid, original, cfg)
+          const cutoff = original.length
+          entry = {
+            ...entry,
+            pending: false,
+            cutoff,
+            anchor: cutoff > 0 ? fingerprint(original[cutoff - 1]) : null,
+            backup: file,
+            appliedAt: Date.now(),
+          }
+          mapping[sid] = entry
+          saveArmed(mapping)
+          trace(`cutoff session=${sid} cutoff=${cutoff} backup=${file}`)
+        }
+
+        const cutoff = Number(entry.cutoff)
+        if (!Number.isInteger(cutoff) || cutoff <= 0) return
+        if (event.messages.length < cutoff) {
+          trace(`stale-cutoff session=${sid} cutoff=${cutoff} have=${event.messages.length} (skip)`)
+          return
+        }
+        if (entry.anchor && fingerprint(event.messages[cutoff - 1]) !== entry.anchor) {
+          trace(`stale-cutoff session=${sid} cutoff=${cutoff} anchor mismatch (skip)`)
+          return
+        }
+
         const before = event.messages.length
         const charsBefore = chars(event.messages)
-        const next = trimMessages(event.messages, cfg)
+        const prefix = event.messages.slice(0, cutoff)
+        const tail = event.messages.slice(cutoff)
+        const next = trimMessages(prefix, cfg).concat(tail)
+        // 原地替换，避免实现方持有原数组引用
         event.messages.splice(0, event.messages.length, ...next)
         trace(
-          `trim session=${sid} keep=${cfg.keep} toolLine=${cfg.toolLine} ` +
+          `trim session=${sid} keep=${cfg.keep} toolLine=${cfg.toolLine} cutoff=${cutoff} ` +
             `messages ${before}->${event.messages.length} chars ${charsBefore}->${chars(event.messages)}`,
         )
         if (process.env.SIMPLE_TRIM_LOG === "1") {
-          console.error(`[simple-trim] ${sid} ${before} -> ${event.messages.length} messages (keep=${cfg.keep})`)
+          console.error(`[simple-trim] ${sid} ${before} -> ${event.messages.length} messages (keep=${cfg.keep}, cutoff=${cutoff})`)
         }
       } catch (error) {
         // 绝不把异常抛回 opencode：否则整轮会话会 "Failed to drain Session"

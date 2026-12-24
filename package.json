@@ -1,8 +1,8 @@
 {
   "name": "simple-trim",
-  "version": "1.0.2",
+  "version": "2.0.0",
   "type": "module",
-  "description": "Manual, LLM-free context trimming for OpenCode v2 (/trim, /untrim)",
+  "description": "One-shot manual context trimming for OpenCode v2 (/trim, no LLM call)",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -22,14 +22,12 @@
   ],
   "files": [
     "server.js",
-    "tui.js",
     "shared.js",
     "README.md",
     "LICENSE"
   ],
   "exports": {
-    "./server": "./server.js",
-    "./tui": "./tui.js"
+    "./server": "./server.js"
   },
   "scripts": {
     "test": "node test.mjs",
